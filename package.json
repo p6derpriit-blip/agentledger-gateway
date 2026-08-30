@@ -1,0 +1,41 @@
+{
+  "name": "agentledger-gateway",
+  "version": "1.0.0",
+  "description": "A logging and policy proxy for the Model Context Protocol. Records every tool call your AI agents make, and can block the ones you have not allowed.",
+  "type": "module",
+  "bin": {
+    "agentledger-gateway": "./agentledger-gateway.mjs"
+  },
+  "main": "./agentledger-gateway.mjs",
+  "exports": {
+    ".": "./agentledger-gateway.mjs"
+  },
+  "files": [
+    "agentledger-gateway.mjs",
+    "shared/",
+    "gateway.config.example.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test-gateway.mjs && node test-policy.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "audit-log",
+    "observability",
+    "policy",
+    "guardrails",
+    "ai-governance",
+    "claude",
+    "cursor"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

@@ -1,0 +1,7 @@
+node_modules/
+*.log
+*.jsonl
+gateway.config.json
+.env
+.env.*
+.DS_Store

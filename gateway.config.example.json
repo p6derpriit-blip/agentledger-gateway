@@ -1,0 +1,48 @@
+{
+  "//": "Copy to gateway.config.json and point AGENTLEDGER_GATEWAY_CONFIG at it.",
+
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/projects"]
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_..." }
+    }
+  },
+
+  "//policy": [
+    "Optional. Rules are evaluated in ascending priority and the FIRST MATCH",
+    "WINS, so a narrow allow can sit in front of a broad deny.",
+    "tool_pattern accepts an exact name, a 'server:*' prefix, or '*'.",
+    "arg_contains is an optional case-insensitive substring of the serialized",
+    "arguments. action is allow | deny | require_approval.",
+    "require_approval needs a hosted AgentLedger backend — there is nowhere",
+    "local for a person to answer — so without one those calls are refused."
+  ],
+  "policy": {
+    "rules": [
+      {
+        "name": "Never touch production",
+        "tool_pattern": "*",
+        "arg_contains": "production",
+        "action": "deny",
+        "priority": 10
+      },
+      {
+        "name": "Reading GitHub is fine",
+        "tool_pattern": "github:get_file_contents",
+        "action": "allow",
+        "priority": 20
+      },
+      {
+        "name": "Everything else on GitHub is logged only",
+        "tool_pattern": "github:*",
+        "action": "allow",
+        "priority": 100
+      }
+    ]
+  }
+}
