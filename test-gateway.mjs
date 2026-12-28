@@ -17,7 +17,7 @@ import { createInterface } from "node:readline";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { writeFileSync, mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -36,12 +36,30 @@ const section = (t) => console.log(`\n— ${t} —`);
 
 // ── Capture server (stands in for /api/ingest) ──────────────────────────────
 
-function startCapture({ failRequests = false } = {}) {
+/**
+ * `failRequests` fails ingest only. `policy` is what GET /api/policy serves:
+ * an object ({ rules, controls, version }) or "fail" for a 500. Policy fetches
+ * are counted in `policyHits`, not mixed into `received`.
+ */
+function startCapture({ failRequests = false, policy } = {}) {
   const received = [];
+  const policyHits = { n: 0 };
+  const feed = policy ?? { rules: [], controls: {}, version: "sha256:testpolicy" };
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
+      if (req.url?.startsWith("/api/policy")) {
+        policyHits.n++;
+        if (feed === "fail") {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end('{"error":"policy down"}');
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(feed));
+        return;
+      }
       received.push({
         url: req.url,
         auth: req.headers.authorization,
@@ -65,7 +83,7 @@ function startCapture({ failRequests = false } = {}) {
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () =>
-      resolve({ server, received, port: server.address().port }),
+      resolve({ server, received, policyHits, port: server.address().port }),
     );
   });
 }
@@ -168,6 +186,8 @@ function startGateway({ port, env = {}, upstreams }) {
       AGENTLEDGER_API_KEY: port ? "agl_live_testkey000000000000000000" : "",
       AGENTLEDGER_ACTOR: "tester@example.com",
       AGENTLEDGER_DEBUG: "",
+      // Never the developer's own ~/.ovelin/spool.
+      AGENTLEDGER_SPOOL_DIR: join(dirname(configPath), "spool"),
       ...env,
     },
   });
@@ -179,67 +199,6 @@ const settle = (ms = 350) => new Promise((r) => setTimeout(r, ms));
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 async function main() {
-  // ═══ Standalone: the local file sink ═══
-  // The sink that works with no account. It is the one most people will rely
-  // on, so the negative assertions matter as much as the positive one: a local
-  // file must not become the place where tool RESULTS leak, having been kept
-  // out of the hosted trail.
-  section("local file sink (no account)");
-  {
-    const logFile = join(mkdtempSync(join(tmpdir(), "agl-log-")), "audit.jsonl");
-    const host = startGateway({
-      port: null, // no hosted backend at all
-      env: { AGENTLEDGER_LOG_FILE: logFile },
-    });
-
-    await host.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "test-host", version: "1" },
-    });
-    host.notify("notifications/initialized");
-    await host.request("tools/list");
-
-    const res = await host.request("tools/call", {
-      name: "alpha__echo",
-      // Redaction fires on the key name `token`, so the value need not imitate
-      // any real provider — and should not, or it trips secret scanners.
-      arguments: { text: "hello", token: "EXAMPLE-not-a-real-token-000000" },
-    });
-    check("the call still succeeds with only a file sink", !res.error, JSON.stringify(res));
-
-    await settle(400);
-    check("an audit file was written", existsSync(logFile));
-
-    const lines = existsSync(logFile)
-      ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
-      : [];
-    check("it contains at least one event", lines.length > 0, `lines=${lines.length}`);
-
-    let parsed = [];
-    try {
-      parsed = lines.map((l) => JSON.parse(l));
-      check("every line is valid JSON", true);
-    } catch (e) {
-      check("every line is valid JSON", false, String(e));
-    }
-
-    const raw = lines.join("\n");
-    check(
-      "the event names the tool that ran",
-      parsed.some((e) => String(e.action ?? "").includes("echo")),
-      raw.slice(0, 300),
-    );
-    check(
-      "a credential in the arguments is not written to disk",
-      !/EXAMPLE-not-a-real-token/.test(raw),
-    );
-    check("tool results are not written to disk", !/echoed/i.test(raw));
-    check("events carry a recording timestamp", parsed.every((e) => !!e.recorded_at));
-
-    await host.close();
-  }
-
   // ═══ Protocol correctness ═══
   section("protocol");
   {
@@ -523,6 +482,85 @@ async function main() {
     cap.server.close();
   }
 
+  // ═══ Central policy, end to end ═══
+  section("central policy on real names");
+  {
+    // Rules exactly as the dashboard tells people to write them.
+    const cap = await startCapture({
+      policy: {
+        rules: [
+          { id: "r1", name: "No echo", tool_pattern: "alpha:echo", action: "deny", priority: 10 },
+          { id: "r2", name: "No reads of notes", tool_pattern: "alpha:resources/read", action: "deny", priority: 20 },
+        ],
+        controls: {},
+        version: "sha256:v1",
+      },
+    });
+    const host = startGateway({ port: cap.port });
+    await host.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+    host.notify("notifications/initialized");
+    await host.request("tools/list");
+
+    // echo succeeds on its own, so a refusal here can only come from policy.
+    const denied = await host.request("tools/call", { name: "alpha__echo", arguments: { text: "should not run" } });
+    check("server:tool deny rule blocks the namespaced tool", denied.result?.isError === true, JSON.stringify(denied));
+    check("refusal names the rule", /No echo/.test(denied.result?.content?.[0]?.text ?? ""));
+    check("the upstream never ran", !JSON.stringify(denied).includes("alpha:should not run"));
+
+    const ok = await host.request("tools/call", { name: "alpha__read_file", arguments: { path: "/tmp/x" } });
+    check("other tools still pass", /SUPER_SECRET_FILE_BODY/.test(ok.result?.content?.[0]?.text ?? ""));
+
+    const read = await host.request("resources/read", { uri: "alpha__file:///notes.txt" });
+    check("resources/read is gated by policy", Boolean(read.error), JSON.stringify(read));
+    check("resource body was not returned", !JSON.stringify(read).includes("RESOURCE_BODY_SECRET"));
+
+    await settle();
+    const blocked = cap.received.filter((r) => r.body?.metadata?.blocked === true);
+    check("both refusals are audited", blocked.length === 2, `${blocked.length}`);
+    check(
+      "every event names the policy version",
+      cap.received.length > 0 && cap.received.every((r) => r.body?.metadata?.policy_version === "sha256:v1"),
+      JSON.stringify(cap.received.map((r) => r.body?.metadata?.policy_version)),
+    );
+    check("refusals record the rule", blocked.every((r) => typeof r.body?.metadata?.policy_rule === "string"));
+
+    await host.close();
+    cap.server.close();
+  }
+  {
+    // The org-wide halt stops every path, not only tools/call.
+    const cap = await startCapture({ policy: { rules: [], controls: { halted: true, halt_reason: "drill" }, version: "sha256:h" } });
+    const host = startGateway({ port: cap.port });
+    await host.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+    host.notify("notifications/initialized");
+    await host.request("tools/list");
+
+    const call = await host.request("tools/call", { name: "alpha__echo", arguments: { text: "x" } });
+    const read = await host.request("resources/read", { uri: "alpha__file:///notes.txt" });
+    check("halt blocks tool calls", call.result?.isError === true);
+    check("halt blocks resource reads", Boolean(read.error) && /halted/i.test(read.error?.message ?? ""), JSON.stringify(read));
+
+    await host.close();
+    cap.server.close();
+  }
+  {
+    // Enforce mode, ingest healthy, policy feed down from the start: refuse.
+    const cap = await startCapture({ policy: "fail" });
+    const host = startGateway({ port: cap.port, env: { AGENTLEDGER_MODE: "enforce" } });
+    await host.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+    host.notify("notifications/initialized");
+    await host.request("tools/list");
+
+    const res = await host.request("tools/call", { name: "alpha__echo", arguments: { text: "should not run" } });
+    check("enforce mode refuses while policy has never loaded", res.result?.isError === true, JSON.stringify(res));
+    check("refusal says the policy could not be loaded", /policy could not be loaded/i.test(res.result?.content?.[0]?.text ?? ""));
+    check("the policy feed was actually tried", cap.policyHits.n > 0);
+    check("nothing reached the upstream", !JSON.stringify(res).includes("alpha:should not run"));
+
+    await host.close();
+    cap.server.close();
+  }
+
   // ═══ Availability / failure handling ═══
   section("resilience");
   {
@@ -564,7 +602,7 @@ async function main() {
     cap.server.close();
   }
   {
-    const host = startGateway({ port: 0 });
+    const host = startGateway({ port: 0, env: { AGENTLEDGER_ALLOW_UNLOGGED: "1" } });
     host.raw("this is not json");
     host.raw('{"jsonrpc":"2.0","id":99,"method":"ping"}');
     const ok = await new Promise((resolve) => {
@@ -653,7 +691,7 @@ async function main() {
     child.stderr.on("data", (d) => (err += d));
     const code = await new Promise((r) => child.on("exit", r));
     check("enforce mode refuses to start unconfigured", code === 1, `exit=${code}`);
-    check("enforce failure names the missing credentials", /AGENTLEDGER_URL/.test(err), err);
+    check("enforce failure names the missing credentials", /OVELIN_URL, OVELIN_ORG_ID, OVELIN_API_KEY not set/.test(err), err);
   }
   {
     const cfg = makeConfig({ alpha: { command: process.execPath, args: [MOCK] } });

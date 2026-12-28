@@ -1,0 +1,50 @@
+{
+  "//": [
+    "Copy the hooks block into ~/.claude/settings.json (you), .claude/settings.json (a project),",
+    "or managed settings (a team: users and agents can't change those).",
+    "PreToolUse blocks by your Ovelin rules. The other two record how each call ended.",
+    "\"onFailure\": \"block\" is what makes a guard that can't start (a missing file, a crash) stop the call. Without it Claude Code runs the call unchecked.",
+    "Put OVELIN_URL, OVELIN_ORG_ID and OVELIN_API_KEY in your environment, or in the env block of",
+    "settings that are NOT committed to git.",
+    "Keep the PreToolUse timeout above your approval timeout (120 s by default) plus 45 s."
+  ],
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /absolute/path/to/integrations/claude-code/ovelin-guard.mjs",
+            "timeout": 300,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /absolute/path/to/integrations/claude-code/agentledger-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /absolute/path/to/integrations/claude-code/agentledger-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

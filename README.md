@@ -1,81 +1,77 @@
-# AgentLedger Gateway
+# Ovelin Gateway
 
 A logging and policy proxy for the **Model Context Protocol**. Your AI host
 connects to the gateway; the gateway connects to your real MCP servers. Every
-tool call passes through it — recorded, and optionally refused.
+tool call to those servers passes through it: recorded, and refused if your
+rules say so.
 
 ```
   host                gateway                     upstream MCP servers
 ┌────────┐   MCP    ┌───────────────────┐  MCP   ┌────────────────────┐
-│ Claude │ ───────▶ │  log · policy      │ ─────▶ │ filesystem, github │
-│ Cursor │ ◀─────── │  ↓ audit trail     │ ◀───── │ postgres, custom…  │
+│ Claude │ ───────▶ │  policy · record   │ ─────▶ │ filesystem, github │
+│ Cursor │ ◀─────── │                    │ ◀───── │ postgres, custom…  │
 └────────┘          └───────────────────┘        └────────────────────┘
 ```
 
-Zero dependencies. One file you can read in an afternoon. No account required.
+No dependencies. No account required. (The repository keeps its original name,
+`agentledger-gateway`.)
+
+> **Upgrading from 1.0.0?** Do, and read the [changelog](CHANGELOG.md) first:
+> a few defaults changed.
 
 ## Why a proxy and not an MCP tool
 
-An MCP server can expose a `log_action` tool — but a tool is something the model
-*chooses* to call. "The AI recorded what it felt like recording" is not evidence.
+An MCP server can expose a `log_action` tool, but a tool is something the model
+*chooses* to call. The gateway sits in the transport path, so calls the host
+makes to the servers behind it always pass through it.
 
-The gateway sits in the **transport path**. The model cannot route around it,
-because it is the only thing the host is connected to. That difference is the
-entire design rationale.
+It covers those servers only. A host's built-in tools, such as a shell or file
+editor, and servers you leave connected directly, don't pass through it. For
+Claude Code, the hooks in [`claude-code/`](claude-code/README.md) cover those too.
 
-| | Coverage | Model can skip it |
-|---|---|---|
-| `log_action` MCP tool | Voluntary | **Yes** |
-| **This gateway** | **Complete** | **No** |
+**An agent with a shell can get around it.** It can start a tool server itself,
+or call the service behind it, with any credential your user can read. Rules here
+stop the call, not every other way to the same result. Where that matters, run
+the gateway and its credentials as another user or on another machine.
 
 ## Quick start
 
-**1. Describe your upstream servers.** Copy `gateway.config.example.json` to
-`gateway.config.json` and paste in the `mcpServers` entries your host already
-uses — the shape is identical, so it is a copy and paste.
+Needs Node.js 20 or later.
 
-**2. Point your host at the gateway instead.**
+**1. Describe your servers.** Copy `gateway.config.example.json` to
+`gateway.config.json` and paste in the `mcpServers` entries your host uses now.
+
+**2. Point your host at the gateway instead.** Replace those entries with one:
 
 ```json
 {
   "mcpServers": {
-    "agentledger": {
+    "ovelin": {
       "command": "node",
       "args": ["/absolute/path/to/agentledger-gateway/agentledger-gateway.mjs"],
       "env": {
-        "AGENTLEDGER_GATEWAY_CONFIG": "/absolute/path/to/gateway.config.json",
-        "AGENTLEDGER_LOG_FILE": "/absolute/path/to/agent-audit.jsonl"
+        "OVELIN_GATEWAY_CONFIG": "/absolute/path/to/gateway.config.json",
+        "OVELIN_LOG_FILE": "/absolute/path/to/agent-audit.jsonl"
       }
     }
   }
 }
 ```
 
-(Clone this repo anywhere and point at the file. There is nothing to build and
-nothing to install.)
+Keep the settings in this `env` block. Most hosts start servers with a clean
+environment, so variables from your shell profile don't arrive.
 
-That is the whole setup. Restart your host and every tool call lands in
-`agent-audit.jsonl`, one JSON object per line:
+**3. Restart the host.** Tools appear as `filesystem__read_file`. Call one, and
+a line lands in `agent-audit.jsonl`:
 
 ```json
-{"source":"mcp_gateway","action":"mcp:github/create_issue","outcome":"success","actor":"you@example.com","timestamp":"…","metadata":{"upstream_server":"github","tool_name":"create_issue","duration_ms":412}}
+{"source":"mcp_gateway","agent_name":"MCP Gateway","action":"mcp:github/create_issue","outcome":"success","actor":"you@example.com","timestamp":"…","metadata":{"upstream_server":"github","tool_name":"create_issue","phase":"outcome","duration_ms":412},"recorded_at":"…"}
 ```
-
-## What it never records
-
-Tool **results** and resource **bodies** never reach any sink. Only the fact of
-the call, its arguments and metadata. Arguments are scanned before storage and
-anything that looks like a credential is masked.
-
-This is asserted negatively in the tests — a known secret and a known result
-string must be *absent* from the output — because it is the property most likely
-to regress without anyone noticing.
 
 ## Policy
 
-Rules live in the same config file. They are evaluated in ascending `priority`
-and **the first match wins**, so a narrow `allow` can sit in front of a broad
-`deny` without needing negation.
+Rules live in the same config file. They are read in ascending `priority` and
+**the first match wins**, so a narrow `allow` can sit in front of a broad `deny`.
 
 ```json
 {
@@ -90,69 +86,82 @@ and **the first match wins**, so a narrow `allow` can sit in front of a broad
 }
 ```
 
-`tool_pattern` accepts an exact tool name, a `server:*` prefix, or `*`.
-`arg_contains` is an optional case-insensitive substring of the serialized
-arguments. A blocked call is still recorded — the attempt is evidence too.
+- `tool_pattern`: an exact name, `server:*`, or `*`. Any form a host shows works:
+  `github:x`, `github__x`, `github/x`, in any letter case.
+- `arg_contains`: optional text to look for in the arguments, on a rule that
+  denies or asks. A best-effort match, not a boundary: arguments can be encoded,
+  split or reworded.
+- A call no rule matches is allowed.
+- With an Ovelin account, the organization's rules are read the same way, as a
+  second list, and the stricter answer wins (deny, then approval, then allow).
+  A rule in this file can add a restriction; it can't lift one set in Ovelin.
+- A blocked call is still recorded.
 
 ## Modes
 
-```bash
-AGENTLEDGER_MODE=monitor   # log best-effort, never block a call (default)
-AGENTLEDGER_MODE=enforce   # no unlogged actions: if it cannot be recorded, it is refused
+| | `monitor` (default) | `enforce` |
+|---|---|---|
+| Deny and approval rules | Applied | Applied |
+| Records can't be written right now | Calls run; records for Ovelin wait and are sent again | Calls are refused |
+| Ovelin refuses the key | Calls are refused | Calls are refused |
+| Nowhere to record | Doesn't start | Doesn't start |
+
+`enforce` records the intent *before* the call runs, so it writes two events per
+call and adds that write to the call's latency.
+
+## Blocking credentials and tools
+
+`OVELIN_BLOCK_SECRETS=1` refuses a call whose arguments contain what looks like
+a live credential. `OVELIN_DENY_TOOLS=github:delete_repo,drop_table` is a
+machine-local deny list that no rule can relax.
+
+## What it never records
+
+Tool **results** and resource **bodies**. Arguments are recorded, with
+recognised credential formats masked first. Other personal data in arguments is
+recorded as it is.
+
+## Optional: Ovelin
+
+Connect it to [Ovelin](https://ovelin.dev) and the same events go to a shared,
+tamper-evident trail, with central rules, an organization-wide halt, and
+**approvals**: a call waits until a person answers. Add to the `env` block. The
+file then holds your key, so keep it out of git (a project's `.mcp.json` is
+often committed):
+
+```json
+"OVELIN_URL": "https://ovelin.dev",
+"OVELIN_ORG_ID": "your-organization-id",
+"OVELIN_API_KEY": "agl_agent_…"
 ```
 
-`enforce` writes the intent *before* the call runs and refuses if that write
-fails. It costs an extra event per call and adds the write to call latency.
-
-## Blocking credentials
-
-```bash
-AGENTLEDGER_BLOCK_SECRETS=1
-```
-
-Refuses any tool call whose arguments contain what looks like a live credential,
-before it reaches the upstream server. Catches API keys, private keys, tokens
-and card numbers by shape.
-
-```bash
-AGENTLEDGER_DENY_TOOLS=delete_repository,drop_database
-```
-
-A machine-local deny list. It is absolute: no rule from anywhere can relax it.
-
-## Optional: a hosted backend
-
-Point the gateway at [AgentLedger](https://agentledger-steel.vercel.app) and the
-same events go to a tamper-evident, org-wide audit trail instead of a local file
-— with centrally managed rules, an org-wide kill switch, and **approval gates**,
-where a call is paused mid-flight until a human approves it in the browser or
-from Slack.
-
-```bash
-export AGENTLEDGER_URL="https://your-instance"
-export AGENTLEDGER_ORG_ID="…"
-export AGENTLEDGER_API_KEY="agl_live_…"
-```
-
-Both sinks can run at once. Approval gates need the hosted backend, because
-there is nowhere local for a person to answer.
+You can use both at once; in `enforce` mode only Ovelin's answer then counts as
+recorded. Records that can't be sent are kept in `~/.ovelin/spool`, readable by
+you only, and sent later. An agent running as you can delete them.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `AGENTLEDGER_GATEWAY_CONFIG` | — | **Required.** Path to your JSON config. |
-| `AGENTLEDGER_LOG_FILE` | — | Local JSONL audit file. |
-| `AGENTLEDGER_MODE` | `monitor` | `monitor` or `enforce`. |
-| `AGENTLEDGER_BLOCK_SECRETS` | off | `1` refuses calls carrying credentials. |
-| `AGENTLEDGER_DENY_TOOLS` | — | Comma-separated absolute deny list. |
-| `AGENTLEDGER_AGENT` | `MCP Gateway` | Name reported for this agent. |
-| `AGENTLEDGER_ACTOR` | detected | Who is driving; falls back to user@host. |
-| `AGENTLEDGER_DEBUG` | off | `1` for verbose stderr. |
-| `AGENTLEDGER_UPSTREAM_TIMEOUT_MS` | `30000` | Per-call upstream timeout. |
-| `AGENTLEDGER_URL` / `_ORG_ID` / `_API_KEY` | — | Hosted backend. |
-| `AGENTLEDGER_POLICY_REFRESH_MS` | `15000` | Rule cache; also the kill-switch delay. |
-| `AGENTLEDGER_APPROVAL_TIMEOUT_MS` | `120000` | How long a paused call waits. |
+| `OVELIN_GATEWAY_CONFIG` | required | Path to your JSON config |
+| `OVELIN_LOG_FILE` | none | Local record, one JSON object per line |
+| `OVELIN_MODE` | `monitor` | `monitor` or `enforce` |
+| `OVELIN_URL`, `OVELIN_ORG_ID`, `OVELIN_API_KEY` | none | Ovelin; set all three |
+| `OVELIN_API_KEY_FILE` | none | Read the key from this file instead |
+| `OVELIN_PASS_ENV` | none | Extra environment variables tool servers may see, comma-separated |
+| `OVELIN_AGENT` | `MCP Gateway` | This agent's name; ignored with an agent key |
+| `OVELIN_ACTOR` | user@host | Who is driving |
+| `OVELIN_BLOCK_SECRETS` | off | Refuse calls carrying credentials |
+| `OVELIN_DENY_TOOLS` | none | Comma-separated deny list |
+| `OVELIN_ALLOW_UNLOGGED` | off | Proxy without any record |
+| `OVELIN_UPSTREAM_TIMEOUT_MS` | `300000` | Longest a tool call may take |
+| `OVELIN_POLICY_REFRESH_MS` | `15000` | How long central rules are cached, at most 60000; also the delay of a halt |
+| `OVELIN_POLICY_MAX_AGE_MS` | `600000` | `enforce`: oldest central policy to trust |
+| `OVELIN_APPROVAL_TIMEOUT_MS` | `120000` | How long a call waits for approval |
+| `OVELIN_SPOOL_DIR` | `~/.ovelin/spool` | Where unsent records are kept |
+| `OVELIN_DEBUG` | off | `1` for more on stderr |
+
+The older `AGENTLEDGER_*` names work too.
 
 ## Tests
 
@@ -160,13 +169,8 @@ there is nowhere local for a person to answer.
 npm test
 ```
 
-No install step — there are no dependencies, which is deliberate for something
-that sees every tool call your agents make.
-
-The suite spawns the real gateway against a real mock upstream and drives it
-over stdio exactly as a host would. The assertions that matter are the negative
-ones: results must not leak, credentials must not be stored, and every failure
-path must refuse rather than pass a call through.
+There is nothing to install. The suites start the real gateway against a mock
+server and count what actually ran.
 
 ## License
 

@@ -5,19 +5,25 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       matrix:
         node: [20, 22, 24]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      # Pinned by commit SHA: a moved tag would run someone else's code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
-      # No install step: the gateway has zero runtime and zero dev dependencies,
-      # which is deliberate — a proxy that sees every tool call your agents make
-      # should not pull in a supply chain to do it.
+      # No install step: there are no dependencies, on purpose.
       - run: node test-gateway.mjs
       - run: node test-policy.mjs
+      - run: node test-record-or-stop.mjs
+      - run: node claude-code/test-guard.mjs
+      - run: node claude-code/test-hook.mjs
