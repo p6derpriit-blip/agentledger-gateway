@@ -54,7 +54,8 @@ function run(o, hook, env = {}) {
   child.stderr.on("data", (d) => (err += d));
   child.stdin.on("error", () => {}); // it may stop reading before we finish writing
   child.stdin.end(typeof hook === "string" ? hook : JSON.stringify({ hook_event_name: "PreToolUse", session_id: "s1", tool_use_id: "t1", cwd: "/w", ...hook }));
-  return new Promise((r) => child.on("exit", (code) => {
+  // "close", not "exit": on Linux the answer can still be on its way when the process ends.
+  return new Promise((r) => child.on("close", (code) => {
     const d = out ? JSON.parse(out).hookSpecificOutput : null;
     r({ code, out, err, denied: d?.permissionDecision === "deny", reason: d?.permissionDecisionReason ?? "" });
   }));
